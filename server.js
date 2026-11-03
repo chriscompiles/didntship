@@ -537,6 +537,16 @@ async function ensureSchema() {
       [4, "Too many Linux distros", "coderama"]
     );
     await publishOwnerConfession(client);
+    // The schema transaction holds the copes table lock while this one-off entry is seeded.
+    await client.query(
+      `INSERT INTO copes (body, handle, link, amount_pence, currency, is_complimentary)
+       SELECT $1, $2, $3, 0, $4, TRUE
+       WHERE NOT EXISTS (
+         SELECT 1 FROM copes WHERE body = $1 AND handle = $2 AND is_complimentary = TRUE
+       )`,
+      ["Mothballed PulseWatch. It shipped. Unfortunately the moat didn’t.",
+        "chriscompiles", "https://x.com/chriscompiles", PAYMENT_CURRENCY]
+    );
     await client.query(
       "UPDATE copes SET is_hidden = TRUE WHERE id = $1 AND body = $2 AND handle = $3",
       [4, "Too many Linux distros", "coderama"]
