@@ -105,19 +105,6 @@ async function harness(initialRows = [], failMigration = false, failPinnedInsert
         }
         return { rows: [] };
       }
-      if (sql.includes("AS complimentary_total")) {
-        assert.match(sql, /SUM\(CASE WHEN is_complimentary THEN 0 ELSE amount_pence END\)/);
-        assert.match(sql, /WHERE is_demo = FALSE/);
-        const totals = new Map();
-        for (const row of rows.filter((row) => !row.is_demo)) {
-          const currency = row.is_complimentary ? parameters[0] : row.currency;
-          const total = totals.get(currency) || { currency, total: 0, complimentary_total: 0 };
-          total.total += row.is_complimentary ? 0 : row.amount_pence;
-          total.complimentary_total += row.is_complimentary ? parameters[1] : 0;
-          totals.set(currency, total);
-        }
-        return { rows: [...totals.values()] };
-      }
       if (sql.includes("MAX(pinned_until)")) {
         const ends = rows.filter((row) => row.pinned_until && Date.parse(row.pinned_until) > clock).map((row) => Date.parse(row.pinned_until));
         return { rows: [{ next_pin_at: ends.length ? new Date(Math.max(...ends)).toISOString() : null }] };
@@ -128,7 +115,10 @@ async function harness(initialRows = [], failMigration = false, failPinnedInsert
       }
       if (sql.includes("ORDER BY created_at DESC")) {
         assert.match(sql, /WHERE is_hidden = FALSE/);
-        return { rows: rows.filter((row) => !row.is_hidden).reverse() };
+        assert.match(sql, /COUNT\(\*\) FILTER \(WHERE is_demo = FALSE\) OVER \(\)/);
+        const visible = rows.filter((row) => !row.is_hidden);
+        const count = visible.filter((row) => !row.is_demo).length;
+        return { rows: visible.reverse().slice(0, 100).map((row) => ({ ...row, confession_count: count })) };
       }
       if (sql.includes("WHERE id = $1 AND is_hidden = FALSE")) {
         readCalls.push({ sql, parameters });
@@ -262,10 +252,10 @@ test("migration rolls back and prevents startup on failure", async () => {
   assert.equal(h.exitCode, 1);
 });
 
-test("the owner's live post contributes USD 1 to the public total without demo language", async () => {
+test("the owner's live post counts as one published confession without demo language", async () => {
   const h = await harness(demos);
   const html = await h.page();
-  assert.match(html, /class="total">\$1<\/span>/);
+  assert.match(html, /class="confession-count"><strong>1<\/strong> confession on the wall/);
   assert.equal((html.match(/class="badge">demo<\/span>/g) || []).length, 0);
   assert.equal((html.match(/class="amount">\$1<\/span>/g) || []).length, 1);
   assert(!html.includes("Demo posts are examples"));
@@ -289,6 +279,8 @@ test("the Linux demo is removed from the public wall without deleting its paymen
 test("the price button responds to selecting and deselecting a pin", async () => {
   const h = await harness();
   const html = await h.page();
+  assert.match(html, /<details class="spotlight-options">\s*<summary>Add a spotlight<\/summary>/);
+  assert(html.indexOf('id="checkout-price"') < html.indexOf('class="spotlight-options"'));
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   let listener;
   const pin = { checked: false, addEventListener(type, callback) { assert.equal(type, "change"); listener = callback; } };
@@ -299,23 +291,24 @@ test("the price button responds to selecting and deselecting a pin", async () =>
   pin.checked = false; listener(); assert.equal(price.textContent, "$1");
 });
 
-test("new USD payments and older GBP payments retain their own currency and separate totals", async () => {
+test("new USD payments and older GBP payments retain their own currency on the wall", async () => {
   const h = await harness(demos);
   await h.webhook("checkout.session.completed", paid("cs_usd"));
   await h.webhook("checkout.session.completed", paid("cs_gbp", "gbp", 300));
   assert.equal(h.rows[2].currency, "usd");
   assert.equal(h.rows[3].currency, "gbp");
   const html = await h.page();
-  assert.match(html, /class="total">\$2<\/span>/);
-  assert.match(html, /Earlier purchases in other currencies: £3/);
+  assert.match(html, /class="confession-count"><strong>3<\/strong> confessions on the wall/);
+  assert.match(html, /class="amount">£3<\/span>/);
+  assert.match(html, /class="amount">\$1<\/span>/);
 });
 
-test("replayed webhook deliveries do not duplicate posts or inflate the total", async () => {
+test("replayed webhook deliveries do not duplicate posts or inflate the confession count", async () => {
   const h = await harness(demos);
   await h.webhook("checkout.session.completed", paid("cs_repeat"));
   await h.webhook("checkout.session.completed", paid("cs_repeat"));
   assert.equal(h.rows.length, 3);
-  assert.match(await h.page(), /class="total">\$2<\/span>/);
+  assert.match(await h.page(), /class="confession-count"><strong>2<\/strong> confessions on the wall/);
 });
 
 test("the converted owner confession has the normal permalink, social preview and downloadable card", async () => {
@@ -370,11 +363,11 @@ test("later pin buyers cannot displace an earlier buyer before their hour ends",
   assert.equal(h.rows[1].pinned_from, h.rows[0].pinned_until);
   assert.equal(Date.parse(h.rows[1].pinned_until) - Date.parse(h.rows[1].pinned_from), 3600000);
   let html = await h.page();
-  assert.match(html, /id="pinned-title">Pin A<\/h2>/);
+  assert.match(html, /id="pinned-title">Pin A<\/h3>/);
   assert.match(html, /queued · 12 Oct, 13:00 UTC/);
   h.advance(50 * 60000);
   html = await h.page();
-  assert.match(html, /id="pinned-title">Pin B<\/h2>/);
+  assert.match(html, /id="pinned-title">Pin B<\/h3>/);
 });
 
 test("simultaneous pin purchases receive separate consecutive hours", async () => {
@@ -414,18 +407,45 @@ test("legacy active pins retain their remaining time and new buyers queue behind
   assert.equal(h.rows[0].pinned_from, "2026-10-12T11:30:00.000Z");
   await h.webhook("checkout.session.completed", pinned("New pin"));
   assert.equal(h.rows[1].pinned_from, "2026-10-12T12:30:00.000Z");
-  assert.match(await h.page(), /id="pinned-title">Legacy pin<\/h2>/);
+  const html = await h.page();
+  assert.match(html, /id="pinned-title">Legacy pin<\/h3>/);
+  assert(html.indexOf('id="wall-title"') < html.indexOf('id="pinned-title"'));
+  assert(html.indexOf('id="pinned-title"') < html.indexOf('class="feed"'));
 });
 
-test("the hook leads the homepage while the paid total remains accurate supporting detail", async () => {
+test("the homepage leads with the hook, a real card and links to the wall and form", async () => {
   const h = await harness();
   await h.webhook("checkout.session.completed", paid("cs_hook_test"));
   const html = await h.page();
   assert.match(html, /Your side project made \$0\./);
   assert.match(html, /At least make it famous\./);
-  assert.match(html, /class="collective-total"><span class="total">\$1<\/span>/);
-  assert.match(html, /href="\/confessions\/1"/);
+  assert.match(html, /class="hero-example-link" href="\/confessions\/1"/);
+  assert.match(html, /src="\/confessions\/1\/card.png\?v=1"/);
+  assert.match(html, /href="#wall-title">Read the wall/);
+  assert.match(html, /href="#submit-title">Confess for \$1/);
+  assert(html.indexOf('class="feed"') < html.indexOf('id="weekly-award"'));
   assert.match(html, /name="twitter:card" content="summary_large_image"/);
+});
+
+test("the homepage prefers the owner’s real card and falls back when it is hidden", async () => {
+  const h = await harness([
+    { id: 12, body: "Mothballed PulseWatch. It shipped. Unfortunately the moat didn’t.", handle: "chriscompiles", amount_pence: 0, is_complimentary: true },
+    { id: 13, body: "A more recent confession", amount_pence: 100, currency: "usd" },
+    { id: 14, body: "A more recent demo", amount_pence: 300, is_demo: true },
+  ]);
+  const html = await h.page();
+  assert.match(html, /class="hero-example-link" href="\/confessions\/12"/);
+  assert.match(html, /src="\/confessions\/12\/card.png\?v=2"/);
+  assert.match(html, /class="confession-count"><strong>2<\/strong>/);
+  h.rows[0].is_hidden = true;
+  const fallback = await h.page();
+  assert.match(fallback, /class="hero-example-link" href="\/confessions\/13"/);
+  assert.match(fallback, /class="confession-count"><strong>1<\/strong>/);
+  assert(!fallback.includes("Mothballed PulseWatch."));
+  h.rows[1].is_hidden = true;
+  const demoOnly = await h.page();
+  assert(!demoOnly.includes('class="hero-example-link"'));
+  assert(!demoOnly.includes('class="confession-count"'));
 });
 
 test("checkout returns buyers to a private confirmation URL with Stripe's session placeholder", async () => {
@@ -484,6 +504,8 @@ test("public confession pages include per-confession metadata and share actions 
   assert.match(res.body, /Download card/);
   assert.match(res.body, /Copy link/);
   assert.match(res.body, /twitter.com\/intent\/tweet\?/);
+  assert(res.body.indexOf('class="confession-quote"') < res.body.indexOf('class="share-actions"'));
+  assert(res.body.indexOf('class="share-actions"') < res.body.indexOf('class="share-preview"'));
   assert(!res.body.includes("cs_test_private_identifier"));
   assert(!res.body.includes("stripe_session"));
 });

@@ -4,7 +4,7 @@ const express = require("express");
 const { Pool } = require("pg");
 const Stripe = require("stripe");
 const { cardPng } = require("./lib/cards");
-const { socialMeta, renderConfession, renderConfirmation, WEB_ANALYTICS } = require("./lib/sharing");
+const { confessionCardPath, socialMeta, renderConfession, renderConfirmation, WEB_ANALYTICS } = require("./lib/sharing");
 const { createCommunity, SCHEMA: COMMUNITY_SCHEMA } = require("./lib/community");
 const { reactionControl, awardBadge, weeklySection } = require("./lib/community-views");
 const { publishOwnerConfession } = require("./lib/owner-confession");
@@ -23,6 +23,11 @@ const POST_PRICE = 100;
 const PIN_PRICE = 2500;
 const PAYMENT_CURRENCY = "usd";
 const MAX_BODY = 140;
+const PULSEWATCH_CONFESSION = {
+  body: "Mothballed PulseWatch. It shipped. Unfortunately the moat didn’t.",
+  handle: "chriscompiles",
+  link: "https://x.com/chriscompiles",
+};
 
 const app = express();
 app.set("trust proxy", 1);
@@ -272,13 +277,6 @@ app.get("/share-card.png", async (_req, res) => {
 
 app.get("/", async (_req, res) => {
   try {
-    const totals = await pool.query(
-      `SELECT CASE WHEN is_complimentary THEN $1 ELSE currency END AS currency,
-         SUM(CASE WHEN is_complimentary THEN 0 ELSE amount_pence END)::bigint AS total,
-         (COUNT(*) FILTER (WHERE is_complimentary) * $2)::bigint AS complimentary_total
-       FROM copes WHERE is_demo = FALSE GROUP BY 1 ORDER BY 1`,
-      [PAYMENT_CURRENCY, POST_PRICE]
-    );
     const pinned = await pool.query(
       `SELECT * FROM copes
        WHERE is_hidden = FALSE AND pinned_from <= NOW() AND pinned_until > NOW()
@@ -289,7 +287,8 @@ app.get("/", async (_req, res) => {
       "SELECT MAX(pinned_until) AS next_pin_at FROM copes WHERE pinned_until > NOW()"
     );
     const feed = await pool.query(
-      `SELECT * FROM copes
+      `SELECT *, (COUNT(*) FILTER (WHERE is_demo = FALSE) OVER ())::int AS confession_count
+       FROM copes
        WHERE is_hidden = FALSE
        ORDER BY created_at DESC
        LIMIT 100`
@@ -298,7 +297,7 @@ app.get("/", async (_req, res) => {
     const rows = await community.enrich(feed.rows);
     const winner = await community.latestAward();
     res.set("Cache-Control", "public, max-age=0, must-revalidate");
-    res.send(renderPage(totals.rows, pinned.rows[0], rows, queue.rows[0].next_pin_at, winner));
+    res.send(renderPage(feed.rows[0]?.confession_count ?? 0, pinned.rows[0], rows, queue.rows[0].next_pin_at, winner));
   } catch (err) {
     console.error(err);
     res.status(500).send("Database is not ready yet. Check DATABASE_URL.");
@@ -352,17 +351,21 @@ app.post("/checkout", async (req, res) => {
   }
 });
 
-function renderPage(totals, pinned, rows, nextPinAt, winner) {
-  const usd = totals.find((total) => total.currency === PAYMENT_CURRENCY);
-  const usdTotal = Number(usd?.total || 0) + Number(usd?.complimentary_total || 0);
-  const otherTotals = totals
-    .filter((total) => total.currency !== PAYMENT_CURRENCY)
-    .map((total) => money(Number(total.total), total.currency));
-  const earlierPayments = otherTotals.length
-    ? `<p class="site-note">Earlier purchases in other currencies: ${otherTotals.join(" · ")}. Counted separately.</p>`
-    : "";
+function renderPage(confessionCount, pinned, rows, nextPinAt, winner) {
+  const postPrice = money(POST_PRICE);
+  const pitch = `Shelved it? Shipped to silence? Put it on the wall for ${postPrice} and get a card to share.`;
+  const featured = rows.find((row) => !row.is_demo && row.is_complimentary &&
+    row.handle === PULSEWATCH_CONFESSION.handle && row.body === PULSEWATCH_CONFESSION.body)
+    || rows.find((row) => !row.is_demo);
+  const featuredCard = featured ? `<figure class="hero-example">
+        <a class="hero-example-link" href="/confessions/${featured.id}">
+          <img src="${escapeHtml(confessionCardPath(featured))}" width="1200" height="630"
+            alt="${escapeHtml(featured.body)} — ${featured.handle ? "@" + escapeHtml(featured.handle) : "Anonymous builder"}" fetchpriority="high">
+          <span class="hero-example-caption"><span class="eyebrow">From the wall</span><span class="link">View confession</span></span>
+        </a>
+      </figure>` : "";
   const demoNotice = rows.some((row) => row.is_demo)
-    ? `<p class="empty">Demo posts are examples and are not included in the paid total.</p>`
+    ? `<p class="reaction-note">Demo posts are examples. The count reflects published confessions.</p>`
     : "";
   const pinQueueNote = nextPinAt && new Date(nextPinAt) > new Date()
     ? `The queue currently ends ${pinTime(nextPinAt)}. Your full hour follows earlier pins.`
@@ -388,7 +391,7 @@ function renderPage(totals, pinned, rows, nextPinAt, winner) {
             <div class="meta-receipt">${row.is_demo ? '<span class="badge">demo</span>' : ""} ${livePin} <span class="amount">${postAmount(row)}</span></div>
           </div>
           ${reactionControl(row)}
-          <a class="confession-share" href="/confessions/${row.id}">Share this confession <span aria-hidden="true">↗</span></a>
+          <a class="confession-share" href="/confessions/${row.id}">Share this confession</a>
         </article>
       </li>`;
     })
@@ -400,7 +403,7 @@ function renderPage(totals, pinned, rows, nextPinAt, winner) {
           <p class="eyebrow">Currently pinned</p>
           <span class="badge badge-inverse">top of the wall</span>
         </header>
-        <h2 id="pinned-title">${escapeHtml(pinned.body)}</h2>
+        <h3 id="pinned-title">${escapeHtml(pinned.body)}</h3>
         <div class="meta pinned-meta">
           <div class="meta-person">
             ${pinned.handle ? `<span class="handle">@${escapeHtml(pinned.handle)}</span>` : ""}
@@ -419,8 +422,8 @@ function renderPage(totals, pinned, rows, nextPinAt, winner) {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>didntship.lol</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23c93622'/><path d='M24 22h26c19 0 30 10 30 28S69 78 50 78H24zm25 42c9 0 14-5 14-14s-5-14-14-14h-8v28z' fill='%23fff'/></svg>">
-  <meta name="description" content="Your side project made $0. At least make it famous. Confess your unfinished project for $1 and get a shareable card.">
-  ${socialMeta({ title: "Your side project made $0. At least make it famous.", description: "One line. Your excuse. A $1 confession and a shareable card for your unfinished side project.", url: PUBLIC_URL + "/", image: PUBLIC_URL + "/share-card.png?v=1", alt: "Your side project made $0. At least make it famous. didntship.lol" })}
+  <meta name="description" content="${escapeHtml(pitch)}">
+  ${socialMeta({ title: "Your side project made $0. At least make it famous.", description: pitch, url: PUBLIC_URL + "/", image: PUBLIC_URL + "/share-card.png?v=1", alt: "Your side project made $0. At least make it famous. didntship.lol" })}
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -430,24 +433,24 @@ function renderPage(totals, pinned, rows, nextPinAt, winner) {
     <p class="site-note">At least make it famous.</p>
   </header>
   <main id="main-content">
-    <section class="hero hero-hook" aria-labelledby="page-title">
-      <p class="eyebrow hero-eyebrow">For the projects that never made it</p>
-      <h1 id="page-title" class="hook-title">Your side project made $0.<span class="hook-payoff">At least make it famous.</span></h1>
-      <div class="hero-copy">
-        <p class="lede">One line. Your excuse. $1.<br>A place on the wall and a card worth sharing.</p>
-        <p class="hero-aside">The perfect domain. The fifth rewrite. The idea you’ll definitely get back to. We’ve all got one.</p>
+    <section class="hero${featured ? " hero-with-example" : ""}" aria-labelledby="page-title">
+      <div>
+        <p class="eyebrow hero-eyebrow">Side project confessions</p>
+        <h1 id="page-title" class="hook-title">Your side project made $0.<span class="hook-payoff">At least make it famous.</span></h1>
+        <p class="lede">${pitch}</p>
+        <div class="hero-actions">
+          <a class="action-link action-primary" href="#submit-title">Confess for ${postPrice}</a>
+          <a class="action-link" href="#wall-title">Read the wall</a>
+        </div>
+        ${confessionCount > 0 ? `<p class="confession-count"><strong>${confessionCount.toLocaleString("en-US")}</strong> ${confessionCount === 1 ? "confession" : "confessions"} on the wall</p>` : ""}
       </div>
-      <a class="action-link action-primary hero-cta" href="#submit-title">Make your confession · $1 <span aria-hidden="true">↗</span></a>
-      <p class="collective-total"><span class="total">${money(usdTotal)}</span> collectively spent on admitting it.</p>
-      ${earlierPayments}
+      ${featuredCard}
     </section>
-    ${pinnedBlock}
-    ${weeklySection(winner)}
     <section class="submit-section" aria-labelledby="submit-title">
       <div class="section-intro">
         <p class="eyebrow">Your turn</p>
-        <h2 id="submit-title">Put it in writing.</h2>
-        <p>${money(POST_PRICE)} buys a permanent confession and your own shareable card. Honesty is included.</p>
+        <h2 id="submit-title" tabindex="-1">Put it in writing.</h2>
+        <p>${postPrice} buys a permanent confession and your own shareable card. Honesty is included.</p>
         <p>Prices in US dollars.</p>
       </div>
       <form method="post" action="/checkout">
@@ -467,11 +470,14 @@ function renderPage(totals, pinned, rows, nextPinAt, winner) {
           </label>
         </div>
         <div class="form-action">
-          <label class="check">
-            <input type="checkbox" name="pin" value="1">
-            <span><strong>Buy the spotlight</strong>Pin this to the top for 1 full hour (${money(PIN_PRICE)} total)<br><small>${pinQueueNote}</small></span>
-          </label>
-          <button type="submit"><span>Admit it</span><span id="checkout-price">${money(POST_PRICE)}</span></button>
+          <button type="submit"><span>Admit it</span><span id="checkout-price" aria-live="polite">${postPrice}</span></button>
+          <details class="spotlight-options">
+            <summary>Add a spotlight</summary>
+            <label class="check">
+              <input type="checkbox" name="pin" value="1">
+              <span><strong>Pin this confession for one full hour · ${money(PIN_PRICE)} total</strong>${pinQueueNote}</span>
+            </label>
+          </details>
         </div>
       </form>
     </section>
@@ -479,13 +485,15 @@ function renderPage(totals, pinned, rows, nextPinAt, winner) {
       <header class="wall-header">
         <div>
           <p class="eyebrow">Freshly unshipped</p>
-          <h2 id="wall-title">The wall</h2>
+          <h2 id="wall-title" tabindex="-1">The wall</h2>
         </div>
         <p>Most recent first. Regret lasts forever.</p>
       </header>
+      ${pinnedBlock}
       <ol class="feed">${items || "<li class='empty'>Nobody has admitted it yet.</li>"}</ol>
       ${demoNotice}
       <noscript><p class="reaction-note">Enable JavaScript to react to confessions. Reading and sharing still work without it.</p></noscript>
+      ${weeklySection(winner)}
     </section>
     <footer><span>No accounts. No deletes.</span> <strong>This is the receipt.</strong></footer>
   </main>
@@ -544,8 +552,7 @@ async function ensureSchema() {
        WHERE NOT EXISTS (
          SELECT 1 FROM copes WHERE body = $1 AND handle = $2 AND is_complimentary = TRUE
        )`,
-      ["Mothballed PulseWatch. It shipped. Unfortunately the moat didn’t.",
-        "chriscompiles", "https://x.com/chriscompiles", PAYMENT_CURRENCY]
+      [PULSEWATCH_CONFESSION.body, PULSEWATCH_CONFESSION.handle, PULSEWATCH_CONFESSION.link, PAYMENT_CURRENCY]
     );
     await client.query(
       "UPDATE copes SET is_hidden = TRUE WHERE id = $1 AND body = $2 AND handle = $3",
